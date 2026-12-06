@@ -11,6 +11,12 @@ export type PipelineStage =
   | 'facebook_package'
   | 'saved';
 
+export interface WordPressCapabilities {
+  editPosts: boolean;
+  publishPosts: boolean;
+  uploadFiles: boolean;
+}
+
 export interface WordPressSite {
   id: string;
   name: string;
@@ -23,6 +29,8 @@ export interface WordPressSite {
   lastTestedAt?: string;
   lastTestOk?: boolean;
   lastTestMessage?: string;
+  lastWpUser?: string;
+  lastCapabilities?: WordPressCapabilities;
   createdAt: string;
   updatedAt: string;
 }
@@ -39,6 +47,8 @@ export interface PublicWordPressSite {
   lastTestedAt?: string;
   lastTestOk?: boolean;
   lastTestMessage?: string;
+  lastWpUser?: string;
+  lastCapabilities?: WordPressCapabilities;
   createdAt: string;
   updatedAt: string;
 }

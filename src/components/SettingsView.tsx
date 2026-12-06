@@ -48,7 +48,9 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
   const [savingSite, setSavingSite] = useState(false);
   const [testingForm, setTestingForm] = useState(false);
   const [testingSiteId, setTestingSiteId] = useState<string | null>(null);
+  const [verifyingAll, setVerifyingAll] = useState(false);
   const [siteFeedback, setSiteFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [siteListFeedback, setSiteListFeedback] = useState<{ siteName: string; ok: boolean; message: string } | null>(null);
 
   const [testingAi, setTestingAi] = useState(false);
   const [aiFeedback, setAiFeedback] = useState<{ ok: boolean; message: string } | null>(null);
@@ -87,6 +89,7 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
     try {
       const res = await api.testSite({
         siteId: form.id,
+        name: form.name,
         url: form.url,
         username: form.username,
         appPassword: form.appPassword || undefined,
@@ -134,13 +137,45 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
     }
   };
 
-  const handleTestSavedSite = async (siteId: string) => {
-    setTestingSiteId(siteId);
+  const handleTestSavedSite = async (site: WordPressSite) => {
+    setTestingSiteId(site.id);
+    setSiteListFeedback(null);
     try {
-      await api.testSite({ siteId });
+      const res = await api.testSite({ siteId: site.id });
+      setSiteListFeedback({ siteName: site.name, ok: res.ok, message: res.message });
       onRefresh();
+    } catch (err) {
+      setSiteListFeedback({
+        siteName: site.name,
+        ok: false,
+        message: err instanceof Error ? err.message : 'Connection test failed.',
+      });
     } finally {
       setTestingSiteId(null);
+    }
+  };
+
+  const handleVerifyAllSites = async () => {
+    setVerifyingAll(true);
+    setSiteListFeedback(null);
+    try {
+      const nextStatus = await api.getStatus(true);
+      onRefresh();
+      setSiteListFeedback({
+        siteName: 'All destinations',
+        ok: nextStatus.wordpressConnected,
+        message: nextStatus.wordpressConnected
+          ? `All ${nextStatus.activeSitesCount} site(s) verified with edit_posts and publish_posts capabilities.`
+          : `${nextStatus.connectedSitesCount}/${nextStatus.activeSitesCount} site(s) verified. Inspect failed sites below.`,
+      });
+    } catch (err) {
+      setSiteListFeedback({
+        siteName: 'All destinations',
+        ok: false,
+        message: err instanceof Error ? err.message : 'Verification failed.',
+      });
+    } finally {
+      setVerifyingAll(false);
     }
   };
 
@@ -209,15 +244,48 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
               Connect sites using WordPress Application Passwords for REST API publishing and media uploads.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={openAddForm}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#6366F1] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:opacity-95"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Add destination</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {sites.length > 0 && (
+              <button
+                type="button"
+                disabled={verifyingAll}
+                onClick={() => void handleVerifyAllSites()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-white/[0.1] dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-white/[0.05]"
+              >
+                {verifyingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wifi className="h-3.5 w-3.5" />}
+                <span>Verify all</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openAddForm}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#2563EB] to-[#6366F1] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:opacity-95"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Add destination</span>
+            </button>
+          </div>
         </div>
+
+        {siteListFeedback && (
+          <div
+            role="status"
+            className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium ${
+              siteListFeedback.ok
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-300'
+                : 'border-red-200 bg-red-50 text-red-800 dark:border-red-500/25 dark:bg-red-500/10 dark:text-red-300'
+            }`}
+          >
+            {siteListFeedback.ok ? (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            ) : (
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            )}
+            <span>
+              <strong className="font-semibold">{siteListFeedback.siteName}:</strong> {siteListFeedback.message}
+            </span>
+          </div>
+        )}
 
         {/* Add / Edit Site Form */}
         {formOpen && (
@@ -420,8 +488,47 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
                       {site.targetWordsPerPage} words/page · min {site.minTotalWords} words
                     </span>
                   </div>
+                  {site.lastCapabilities && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+                      <span
+                        className={`rounded-md border px-2 py-0.5 font-mono ${
+                          site.lastCapabilities.editPosts
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-300'
+                            : 'border-red-200 bg-red-50 text-red-700 dark:border-red-500/25 dark:bg-red-500/10 dark:text-red-300'
+                        }`}
+                      >
+                        edit_posts: {site.lastCapabilities.editPosts ? 'yes' : 'no'}
+                      </span>
+                      <span
+                        className={`rounded-md border px-2 py-0.5 font-mono ${
+                          site.lastCapabilities.publishPosts
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-300'
+                            : 'border-red-200 bg-red-50 text-red-700 dark:border-red-500/25 dark:bg-red-500/10 dark:text-red-300'
+                        }`}
+                      >
+                        publish_posts: {site.lastCapabilities.publishPosts ? 'yes' : 'no'}
+                      </span>
+                      <span
+                        className={`rounded-md border px-2 py-0.5 font-mono ${
+                          site.lastCapabilities.uploadFiles
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-300'
+                            : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300'
+                        }`}
+                      >
+                        upload_files: {site.lastCapabilities.uploadFiles ? 'yes' : 'no'}
+                      </span>
+                    </div>
+                  )}
                   {site.lastTestMessage && (
-                    <p className="text-xs text-slate-500 dark:text-slate-400">{site.lastTestMessage}</p>
+                    <p
+                      className={`text-xs leading-relaxed ${
+                        site.lastTestOk === false
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {site.lastTestMessage}
+                    </p>
                   )}
                 </div>
 
@@ -429,7 +536,7 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
                   <button
                     type="button"
                     disabled={testingSiteId === site.id}
-                    onClick={() => void handleTestSavedSite(site.id)}
+                    onClick={() => void handleTestSavedSite(site)}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-white/[0.1] dark:text-slate-200 dark:hover:bg-white/[0.05]"
                   >
                     {testingSiteId === site.id ? (
@@ -458,6 +565,18 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {sites.some((s) => s.lastTestOk === false) && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-950 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200">
+            <div className="font-semibold">WordPress 401 / 403 troubleshooting checklist</div>
+            <ul className="mt-1.5 list-disc space-y-1 pl-4 text-amber-900/90 dark:text-amber-200/90">
+              <li>Use the exact WordPress login username (not display name) and generate a fresh Application Password under Users → Profile → Application Passwords.</li>
+              <li>Ensure the WordPress user role is Author, Editor, or Administrator (Subscribers and Contributors cannot publish posts).</li>
+              <li>Match the exact canonical Site URL (https:// and www vs non-www) so redirects do not strip the Authorization header.</li>
+              <li>If using Apache/LiteSpeed hosting, confirm .htaccess passes HTTP Authorization headers and security plugins (Wordfence, Solid Security, Disable REST API) allow /wp-json/wp/v2/posts.</li>
+            </ul>
           </div>
         )}
       </section>

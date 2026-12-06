@@ -139,7 +139,18 @@ export async function safeFetch(rawUrl: string, options: SafeFetchOptions = {}):
       if (!location) {
         return { response: res, finalUrl: currentUrl };
       }
-      currentUrl = new URL(location, currentUrl).toString();
+      const nextUrl = new URL(location, currentUrl);
+      const prevUrl = new URL(currentUrl);
+      const hasAuthHeader = Boolean(
+        options.headers &&
+          Object.keys(options.headers).some((k) => k.toLowerCase() === 'authorization')
+      );
+      if (hasAuthHeader && prevUrl.protocol === 'https:' && nextUrl.protocol === 'http:') {
+        throw new Error(
+          `Refused insecure redirect from ${prevUrl.origin} to ${nextUrl.origin} while sending credentials. Update the site URL to https://.`
+        );
+      }
+      currentUrl = nextUrl.toString();
       continue;
     }
 

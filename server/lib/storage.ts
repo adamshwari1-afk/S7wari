@@ -75,6 +75,8 @@ export function toPublicSite(site: WordPressSite): PublicWordPressSite {
     lastTestedAt: site.lastTestedAt,
     lastTestOk: site.lastTestOk,
     lastTestMessage: site.lastTestMessage,
+    lastWpUser: site.lastWpUser,
+    lastCapabilities: site.lastCapabilities,
     createdAt: site.createdAt,
     updatedAt: site.updatedAt,
   };

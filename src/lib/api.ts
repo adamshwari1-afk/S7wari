@@ -2,6 +2,7 @@ import type {
   AuthStatus,
   EditorialJob,
   PipelineStage,
+  WordPressCapabilities,
   WordPressSite,
   WorkspaceStatus,
 } from '../types';
@@ -134,7 +135,8 @@ export const api = {
       body: JSON.stringify({ currentPassword, newEmail, newPassword }),
     }),
 
-  getStatus: () => apiFetch<WorkspaceStatus>('/api/status'),
+  getStatus: (verify = false) =>
+    apiFetch<WorkspaceStatus>(verify ? '/api/status?verify=1' : '/api/status'),
   updateSettings: (editorialTone: WorkspaceStatus['editorialTone']) =>
     apiFetch<{ editorialTone: WorkspaceStatus['editorialTone'] }>('/api/settings', {
       method: 'PUT',
@@ -176,8 +178,17 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteSite: (id: string) => apiFetch<{ ok: boolean }>(`/api/sites/${id}`, { method: 'DELETE' }),
-  testSite: (payload: { siteId?: string; url?: string; username?: string; appPassword?: string }) =>
-    apiFetch<{ ok: boolean; message: string; wpUser?: string }>('/api/sites/test', {
+  testSite: (payload: { siteId?: string; name?: string; url?: string; username?: string; appPassword?: string }) =>
+    apiFetch<{
+      ok: boolean;
+      message: string;
+      wpUser?: string;
+      roles?: string[];
+      capabilities?: WordPressCapabilities;
+      canonicalUrl?: string;
+      redirectedFrom?: string;
+      httpStatus?: number;
+    }>('/api/sites/test', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -196,6 +207,7 @@ export const api = {
   streamPublish: (
     payload: {
       jobId: string;
+      siteId?: string;
       publishStatus: 'publish' | 'draft';
       title: string;
       pages: EditorialJob['pages'];

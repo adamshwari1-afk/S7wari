@@ -38,7 +38,14 @@ import { cleanPublishedPageHtml, stripSourceUrlsFromText } from './server/lib/sa
 import { decodeSourceUrl, scrapeArticle } from './server/lib/scraper.ts';
 import { assertSafeExternalUrl } from './server/lib/ssrf.ts';
 import { readStore, toPublicSite, updateStore } from './server/lib/storage.ts';
-import { publishPostToWordPress, testWordPressConnection, uploadImageToWordPress } from './server/lib/wordpress.ts';
+import {
+  WordPressHttpError,
+  normalizeSiteUrl,
+  publishPostToWordPress,
+  resolveCanonicalWordPressBaseUrl,
+  testWordPressConnection,
+  uploadImageToWordPress,
+} from './server/lib/wordpress.ts';
 import type { ArticleImage, ArticlePage, EditorialJob, PipelineStage, WordPressSite } from './server/types.ts';
 
 dotenv.config();
@@ -177,16 +184,53 @@ async function startServer(): Promise<void> {
   });
 
   // --- Workspace status & settings ---
-  app.get('/api/status', requireAuth, async (_req: Request, res: Response) => {
+  app.get('/api/status', requireAuth, async (req: Request, res: Response) => {
     try {
-      const store = await readStore();
-      const connectedSites = store.sites.filter((s) => s.lastTestOk).length;
+      const verifyRequested = req.query.verify === '1' || req.query.verify === 'true';
+      let store = await readStore();
+
+      const sitesToVerify = store.sites.filter(
+        (site) => verifyRequested || site.lastCapabilities === undefined
+      );
+
+      if (sitesToVerify.length > 0) {
+        const results = await Promise.all(
+          sitesToVerify.map(async (site) => ({
+            id: site.id,
+            result: await testWordPressConnection(site),
+          }))
+        );
+        const now = new Date().toISOString();
+        await updateStore((draft) => {
+          for (const { id, result } of results) {
+            const target = draft.sites.find((s) => s.id === id);
+            if (target) {
+              target.lastTestedAt = now;
+              target.lastTestOk = result.ok;
+              target.lastTestMessage = result.message;
+              target.lastWpUser = result.wpUser;
+              target.lastCapabilities = result.capabilities;
+            }
+          }
+        });
+        store = await readStore();
+      }
+
+      const connectedSites = store.sites.filter(
+        (s) =>
+          s.lastTestOk === true &&
+          Boolean(s.lastCapabilities?.editPosts) &&
+          Boolean(s.lastCapabilities?.publishPosts)
+      ).length;
+      const failedSites = store.sites.filter((s) => s.lastTestOk === false).length;
+
       res.json({
         aiConnected: isAiConfigured(),
         aiModel: PRIMARY_MODEL,
         activeSitesCount: store.sites.length,
         connectedSitesCount: connectedSites,
-        wordpressConnected: store.sites.length > 0 && (connectedSites > 0 || store.sites.some((s) => Boolean(s.appPassword))),
+        failedSitesCount: failedSites,
+        wordpressConnected: store.sites.length > 0 && connectedSites === store.sites.length,
         editorialTone: store.settings.editorialTone,
       });
     } catch (err) {
@@ -240,8 +284,15 @@ async function startServer(): Promise<void> {
       }
 
       const parsedUrl = await assertSafeExternalUrl(rawUrl);
-      const cleanUrl = parsedUrl.origin + parsedUrl.pathname.replace(/\/+$/, '');
+      const cleanUrl = normalizeSiteUrl(parsedUrl.toString());
       const now = new Date().toISOString();
+
+      const testResult = await testWordPressConnection({
+        name,
+        url: cleanUrl,
+        username,
+        appPassword,
+      });
 
       const site: WordPressSite = {
         id: crypto.randomUUID(),
@@ -252,6 +303,11 @@ async function startServer(): Promise<void> {
         language,
         targetWordsPerPage,
         minTotalWords,
+        lastTestedAt: now,
+        lastTestOk: testResult.ok,
+        lastTestMessage: testResult.message,
+        lastWpUser: testResult.wpUser,
+        lastCapabilities: testResult.capabilities,
         createdAt: now,
         updatedAt: now,
       };
@@ -271,30 +327,62 @@ async function startServer(): Promise<void> {
       const siteId = req.params.id;
       const body = req.body as Partial<WordPressSite>;
 
+      const storeBefore = await readStore();
+      const existing = storeBefore.sites.find((s) => s.id === siteId);
+      if (!existing) {
+        res.status(404).json({ error: 'WordPress destination not found.' });
+        return;
+      }
+
+      let cleanUrl = existing.url;
+      if (body.url && body.url.trim() !== existing.url) {
+        const parsedUrl = await assertSafeExternalUrl(body.url.trim());
+        cleanUrl = normalizeSiteUrl(parsedUrl.toString());
+      }
+
+      const nextName = body.name?.trim() || existing.name;
+      const nextUsername = body.username?.trim() || existing.username;
+      const nextAppPassword =
+        body.appPassword && body.appPassword.trim() ? body.appPassword.trim() : existing.appPassword;
+
+      const credentialsChanged =
+        cleanUrl !== existing.url ||
+        nextUsername !== existing.username ||
+        nextAppPassword !== existing.appPassword;
+
+      const testResult =
+        credentialsChanged || existing.lastCapabilities === undefined
+          ? await testWordPressConnection({
+              name: nextName,
+              url: cleanUrl,
+              username: nextUsername,
+              appPassword: nextAppPassword,
+            })
+          : null;
+
       const updated = await updateStore(async (draft) => {
         const idx = draft.sites.findIndex((s) => s.id === siteId);
         if (idx === -1) return null;
-        const existing = draft.sites[idx];
-
-        let cleanUrl = existing.url;
-        if (body.url && body.url.trim() !== existing.url) {
-          const parsedUrl = await assertSafeExternalUrl(body.url.trim());
-          cleanUrl = parsedUrl.origin + parsedUrl.pathname.replace(/\/+$/, '');
-        }
+        const current = draft.sites[idx];
 
         const next: WordPressSite = {
-          ...existing,
-          name: body.name?.trim() || existing.name,
+          ...current,
+          name: nextName,
           url: cleanUrl,
-          username: body.username?.trim() || existing.username,
-          appPassword: body.appPassword && body.appPassword.trim() ? body.appPassword.trim() : existing.appPassword,
-          language: body.language?.trim() || existing.language,
+          username: nextUsername,
+          appPassword: nextAppPassword,
+          language: body.language?.trim() || current.language,
           targetWordsPerPage: body.targetWordsPerPage
             ? Math.min(800, Math.max(150, Number(body.targetWordsPerPage)))
-            : existing.targetWordsPerPage,
+            : current.targetWordsPerPage,
           minTotalWords: body.minTotalWords
             ? Math.min(3000, Math.max(300, Number(body.minTotalWords)))
-            : existing.minTotalWords,
+            : current.minTotalWords,
+          lastTestedAt: testResult ? new Date().toISOString() : current.lastTestedAt,
+          lastTestOk: testResult ? testResult.ok : current.lastTestOk,
+          lastTestMessage: testResult ? testResult.message : current.lastTestMessage,
+          lastWpUser: testResult ? testResult.wpUser : current.lastWpUser,
+          lastCapabilities: testResult ? testResult.capabilities : current.lastCapabilities,
           updatedAt: new Date().toISOString(),
         };
         draft.sites[idx] = next;
@@ -328,14 +416,15 @@ async function startServer(): Promise<void> {
 
   app.post('/api/sites/test', requireAuth, async (req: Request, res: Response) => {
     try {
-      const { siteId, url, username, appPassword } = req.body as {
+      const { siteId, name, url, username, appPassword } = req.body as {
         siteId?: string;
+        name?: string;
         url?: string;
         username?: string;
         appPassword?: string;
       };
 
-      let creds: { url: string; username: string; appPassword: string } | null = null;
+      let creds: { name?: string; url: string; username: string; appPassword: string } | null = null;
       if (siteId) {
         const store = await readStore();
         const saved = store.sites.find((s) => s.id === siteId);
@@ -344,12 +433,13 @@ async function startServer(): Promise<void> {
           return;
         }
         creds = {
+          name: name?.trim() || saved.name,
           url: url?.trim() || saved.url,
           username: username?.trim() || saved.username,
           appPassword: appPassword?.trim() || saved.appPassword,
         };
       } else if (url && username && appPassword) {
-        creds = { url: url.trim(), username: username.trim(), appPassword: appPassword.trim() };
+        creds = { name: name?.trim(), url: url.trim(), username: username.trim(), appPassword: appPassword.trim() };
       }
 
       if (!creds) {
@@ -367,6 +457,8 @@ async function startServer(): Promise<void> {
             target.lastTestedAt = new Date().toISOString();
             target.lastTestOk = testResult.ok;
             target.lastTestMessage = testResult.message;
+            target.lastWpUser = testResult.wpUser;
+            target.lastCapabilities = testResult.capabilities;
           }
         });
       }
@@ -664,9 +756,13 @@ async function startServer(): Promise<void> {
       sendSse(res, 'stage', { stage, state, detail });
     };
 
+    let activeStage: PipelineStage = 'uploading_images';
+    let resolvedSiteId: string | null = null;
+
     try {
       const {
         jobId,
+        siteId,
         publishStatus,
         title,
         pages,
@@ -676,6 +772,7 @@ async function startServer(): Promise<void> {
         extractionConfirmed,
       } = req.body as {
         jobId?: string;
+        siteId?: string;
         publishStatus?: 'publish' | 'draft';
         title?: string;
         pages?: ArticlePage[];
@@ -711,26 +808,61 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const site = store.sites.find((s) => s.id === existingJob.siteId);
+      const targetSiteId = siteId?.trim() || existingJob.siteId;
+      const site = store.sites.find((s) => s.id === targetSiteId);
       if (!site) {
         sendSse(res, 'error', { message: 'Destination WordPress site no longer exists. Check Settings.' });
         res.end();
         return;
       }
+      resolvedSiteId = site.id;
 
       const targetStatus: 'publish' | 'draft' = publishStatus === 'draft' ? 'draft' : 'publish';
       const activeTitle = (title ?? existingJob.title).trim() || existingJob.title;
       const activeSeo = seo ?? existingJob.seo;
       const activePages = Array.isArray(pages) && pages.length > 0 ? pages : existingJob.pages;
-      const activeImages = Array.isArray(images) ? images : existingJob.images;
+      const switchedSite = site.id !== existingJob.siteId;
+      const rawImages = Array.isArray(images) ? images : existingJob.images;
+      const activeImages = switchedSite
+        ? rawImages.map((img) => ({
+            ...img,
+            wpMediaId: undefined,
+            wpSourceUrl: undefined,
+            uploadError: undefined,
+          }))
+        : rawImages;
+
+      // Preflight WordPress auth, capabilities, and canonical URL before uploading/publishing
+      const { baseUrl: canonicalBaseUrl, connection } = await resolveCanonicalWordPressBaseUrl(site);
+      await updateStore((draft) => {
+        const target = draft.sites.find((s) => s.id === site.id);
+        if (target) {
+          target.lastTestedAt = new Date().toISOString();
+          target.lastTestOk = connection.ok;
+          target.lastTestMessage = connection.message;
+          target.lastWpUser = connection.wpUser;
+          target.lastCapabilities = connection.capabilities;
+        }
+      });
+
+      const canProceedAsDraft =
+        targetStatus === 'draft' && Boolean(connection.capabilities?.editPosts);
+      if (!connection.ok && !canProceedAsDraft) {
+        throw new WordPressHttpError(
+          connection.message,
+          connection.httpStatus || 401,
+          site.name
+        );
+      }
 
       // Step 4: Upload images to WordPress Media Library
+      activeStage = 'uploading_images';
       const includedImages = activeImages.filter((img) => img.included);
       emitStage(
         'uploading_images',
         'active',
         includedImages.length > 0
-          ? `Uploading ${includedImages.length} image(s) to WordPress Media Library...`
+          ? `Uploading ${includedImages.length} image(s) to ${site.name} Media Library...`
           : 'No images selected; preparing post body...'
       );
 
@@ -751,7 +883,7 @@ async function startServer(): Promise<void> {
           continue;
         }
         try {
-          const uploaded = await uploadImageToWordPress(site, img, activeSeo.slug, i);
+          const uploaded = await uploadImageToWordPress(site, img, activeSeo.slug, i, canonicalBaseUrl);
           urlReplacements.set(img.sourceUrl, uploaded.sourceUrl);
           updatedImages.push({
             ...img,
@@ -761,6 +893,9 @@ async function startServer(): Promise<void> {
           });
           uploadedCount += 1;
         } catch (err) {
+          if (err instanceof WordPressHttpError && (err.status === 401 || err.status === 403)) {
+            throw err;
+          }
           updatedImages.push({
             ...img,
             uploadError: err instanceof Error ? err.message : 'Upload failed',
@@ -772,7 +907,7 @@ async function startServer(): Promise<void> {
         'uploading_images',
         'done',
         includedImages.length > 0
-          ? `${uploadedCount}/${includedImages.length} image(s) uploaded to WordPress Media Library`
+          ? `${uploadedCount}/${includedImages.length} image(s) uploaded to ${site.name} Media Library`
           : 'No images attached'
       );
 
@@ -785,10 +920,10 @@ async function startServer(): Promise<void> {
       const sourceUrlForClean = existingJob.resolvedUrl || existingJob.originalInputUrl;
       const sanitizedSeo = {
         ...activeSeo,
-        metaTitle: stripSourceUrlsFromText(activeSeo.metaTitle, sourceUrlForClean, site.url) || activeSeo.metaTitle,
-        metaDescription: stripSourceUrlsFromText(activeSeo.metaDescription, sourceUrlForClean, site.url),
+        metaTitle: stripSourceUrlsFromText(activeSeo.metaTitle, sourceUrlForClean, canonicalBaseUrl) || activeSeo.metaTitle,
+        metaDescription: stripSourceUrlsFromText(activeSeo.metaDescription, sourceUrlForClean, canonicalBaseUrl),
       };
-      const sanitizedTitle = stripSourceUrlsFromText(activeTitle, sourceUrlForClean, site.url) || activeTitle;
+      const sanitizedTitle = stripSourceUrlsFromText(activeTitle, sourceUrlForClean, canonicalBaseUrl) || activeTitle;
 
       const finalPages: ArticlePage[] = activePages
         .map((page) => {
@@ -820,7 +955,7 @@ async function startServer(): Promise<void> {
             }
           }
 
-          html = cleanPublishedPageHtml(html, sourceUrlForClean, site.url);
+          html = cleanPublishedPageHtml(html, sourceUrlForClean, canonicalBaseUrl);
 
           return {
             ...page,
@@ -838,6 +973,7 @@ async function startServer(): Promise<void> {
         updatedImages.find((img) => img.included && img.wpMediaId)?.wpMediaId;
 
       // Publish to WordPress
+      activeStage = 'publishing';
       emitStage(
         'publishing',
         'active',
@@ -853,6 +989,7 @@ async function startServer(): Promise<void> {
         featuredMediaId,
         categoryName: sanitizedSeo.category,
         tagNames: sanitizedSeo.tags,
+        canonicalBaseUrl,
       });
 
       emitStage(
@@ -863,11 +1000,12 @@ async function startServer(): Promise<void> {
 
       // Update Facebook package with live post URL
       if (!isCopyMode) {
+        activeStage = 'facebook_package';
         emitStage('facebook_package', 'active', 'Finalizing Facebook package with post link...');
       }
       const rawCaption = facebook?.caption ?? existingJob.facebook.caption;
       const updatedFacebook = {
-        caption: stripSourceUrlsFromText(rawCaption, sourceUrlForClean, site.url) || rawCaption,
+        caption: stripSourceUrlsFromText(rawCaption, sourceUrlForClean, canonicalBaseUrl) || rawCaption,
         hashtags: facebook?.hashtags ?? existingJob.facebook.hashtags,
         postUrl: wpPost.link,
       };
@@ -876,12 +1014,16 @@ async function startServer(): Promise<void> {
       }
 
       // Step 7: Save to local DB
+      activeStage = 'saved';
       emitStage('saved', 'active', 'Saving record to workspace history...');
       const totalWords = finalPages.reduce((sum, p) => sum + p.wordCount, 0);
       const savedJob = await updateStore((draft) => {
         const idx = draft.jobs.findIndex((j) => j.id === jobId);
         const nextJob: EditorialJob = {
           ...existingJob,
+          siteId: site.id,
+          siteName: site.name,
+          language: site.language,
           title: sanitizedTitle,
           pages: finalPages,
           totalWords,
@@ -908,6 +1050,17 @@ async function startServer(): Promise<void> {
       res.end();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Publishing to WordPress failed.';
+      if (resolvedSiteId && err instanceof WordPressHttpError && (err.status === 401 || err.status === 403)) {
+        await updateStore((draft) => {
+          const target = draft.sites.find((s) => s.id === resolvedSiteId);
+          if (target) {
+            target.lastTestedAt = new Date().toISOString();
+            target.lastTestOk = false;
+            target.lastTestMessage = msg;
+          }
+        }).catch(() => {});
+      }
+      emitStage(activeStage, 'error', msg);
       sendSse(res, 'error', { message: msg });
       res.end();
     }

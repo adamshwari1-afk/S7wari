@@ -109,15 +109,28 @@ export function Sidebar({
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-slate-600 dark:text-slate-400">WordPress</span>
-              <span
-                className={`font-medium ${
-                  status?.wordpressConnected
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                {status?.wordpressConnected ? 'Connected' : 'Add site'}
-              </span>
+              {(() => {
+                const total = status?.activeSitesCount ?? 0;
+                const verified = status?.connectedSitesCount ?? 0;
+                const failed = status?.failedSitesCount ?? 0;
+                if (total === 0) {
+                  return <span className="font-medium text-slate-500 dark:text-slate-400">Add site</span>;
+                }
+                if (status?.wordpressConnected) {
+                  return <span className="font-medium text-emerald-700 dark:text-emerald-400">Connected</span>;
+                }
+                if (verified > 0) {
+                  return (
+                    <span className="font-medium text-amber-700 dark:text-amber-400">
+                      {verified}/{total} verified
+                    </span>
+                  );
+                }
+                if (failed > 0) {
+                  return <span className="font-medium text-red-600 dark:text-red-400">Auth failed</span>;
+                }
+                return <span className="font-medium text-amber-700 dark:text-amber-400">Not verified</span>;
+              })()}
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-slate-600 dark:text-slate-400">Active sites</span>

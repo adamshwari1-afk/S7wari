@@ -118,9 +118,10 @@ export async function safeFetch(rawUrl: string, options: SafeFetchOptions = {}):
 
     let res: globalThis.Response;
     try {
+      const requestHeaders = new Headers(options.headers);
       res = await fetch(currentUrl, {
         method: options.method ?? 'GET',
-        headers: options.headers,
+        headers: requestHeaders,
         body: options.body,
         redirect: 'manual',
         signal: controller.signal,

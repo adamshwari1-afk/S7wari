@@ -5,29 +5,51 @@ export class WordPressHttpError extends Error {
   status: number;
   siteName: string;
   wpCode?: string;
+  responseBody?: string;
 
-  constructor(message: string, status: number, siteName: string, wpCode?: string) {
+  constructor(message: string, status: number, siteName: string, wpCode?: string, responseBody?: string) {
     super(message);
     this.name = 'WordPressHttpError';
     this.status = status;
     this.siteName = siteName;
     this.wpCode = wpCode;
+    this.responseBody = responseBody;
   }
 }
 
 export function normalizeSiteUrl(rawUrl: string): string {
-  const parsed = new URL(rawUrl.trim());
+  let trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol === 'http:') {
+    parsed.protocol = 'https:';
+  }
   const cleanPath = parsed.pathname
     .replace(/\/+$/, '')
     .replace(/\/(wp-admin|wp-login\.php|wp-json(?:\/.*)?)$/i, '');
   return parsed.origin + cleanPath;
 }
 
-function buildAuthHeader(username: string, appPassword: string): string {
+export function buildAuthHeader(username: string, appPassword: string): string {
   const cleanUser = username.trim();
-  const cleanPass = appPassword.replace(/[\r\n\t\u00A0]+/g, ' ').trim();
+  const cleanPass = appPassword.trim();
   const token = Buffer.from(`${cleanUser}:${cleanPass}`, 'utf8').toString('base64');
   return `Basic ${token}`;
+}
+
+export function formatMaskedAuthHeader(username: string, appPassword: string): string {
+  const cleanUser = username.trim();
+  const cleanPass = appPassword.trim();
+  const token = Buffer.from(`${cleanUser}:${cleanPass}`, 'utf8').toString('base64');
+  const maskedToken =
+    token.length > 12 ? `${token.slice(0, 6)}...${token.slice(-4)}` : '***';
+  const maskedPass =
+    cleanPass.length > 4
+      ? `${cleanPass.slice(0, 2)}${'*'.repeat(Math.min(12, Math.max(4, cleanPass.length - 4)))}${cleanPass.slice(-2)}`
+      : '****';
+  return `Authorization: Basic ${maskedToken} [base64("${cleanUser}:${maskedPass}"), passLen=${cleanPass.length}]`;
 }
 
 function parseWpErrorBody(text: string): { code?: string; message?: string } {
@@ -52,7 +74,7 @@ export function formatWordPressHttpError(params: {
   const { siteName, baseUrl, status, responseText, action } = params;
   const parsed = parseWpErrorBody(responseText);
   const wpCode = parsed.code;
-  const wpMsg = parsed.message || responseText.replace(/\s+/g, ' ').trim().slice(0, 180);
+  const wpMsg = parsed.message || responseText.replace(/\s+/g, ' ').trim().slice(0, 220);
   const host = (() => {
     try {
       return new URL(baseUrl).hostname;
@@ -66,8 +88,8 @@ export function formatWordPressHttpError(params: {
   if (status === 401) {
     return (
       `Site ${label} failed while ${action} (HTTP 401${wpCode ? ` · ${wpCode}` : ''}): ${wpMsg || 'Unauthorized'}. ` +
-      `Likely causes: (1) Application Password is expired, revoked, or mistyped, (2) email/display name was entered instead of the WordPress username, ` +
-      `(3) server/Apache/.htaccess is stripping the Authorization header, or (4) an HTTP→HTTPS / www redirect dropped credentials.`
+      `Likely causes: (1) Application Password is expired, revoked, or mistyped, (2) email/display name was entered instead of the WordPress login username, ` +
+      `(3) server/Apache/LiteSpeed/.htaccess is stripping the Authorization header (add CGIPassAuth On / SetEnvIf Authorization), or (4) an HTTP→HTTPS / www redirect dropped credentials.`
     );
   }
 
@@ -95,6 +117,9 @@ export interface WordPressConnectionResult {
   canonicalUrl?: string;
   redirectedFrom?: string;
   httpStatus?: number;
+  endpoint?: string;
+  responseBody?: string;
+  authHeaderMasked?: string;
 }
 
 const PUBLISH_CAPABLE_ROLES = new Set(['administrator', 'editor', 'author']);
@@ -106,12 +131,17 @@ export async function testWordPressConnection(site: {
   appPassword: string;
 }): Promise<WordPressConnectionResult> {
   const siteName = site.name?.trim() || '';
+  const authHeader = buildAuthHeader(site.username, site.appPassword);
+  const authHeaderMasked = formatMaskedAuthHeader(site.username, site.appPassword);
+
   try {
     const baseUrl = normalizeSiteUrl(site.url);
-    const authHeader = buildAuthHeader(site.username, site.appPassword);
     const endpoint = `${baseUrl}/wp-json/wp/v2/users/me?context=edit`;
 
+    console.info(`[WP Auth] GET ${endpoint} | site="${siteName || baseUrl}" | ${authHeaderMasked}`);
+
     const { response, finalUrl } = await safeFetch(endpoint, {
+      method: 'GET',
       headers: {
         Authorization: authHeader,
         Accept: 'application/json',
@@ -121,25 +151,29 @@ export async function testWordPressConnection(site: {
 
     const canonicalUrl = finalUrl.replace(/\/wp-json\/wp\/v2\/users\/me(?:\?.*)?$/i, '').replace(/\/+$/, '');
     const redirectedFrom = canonicalUrl !== baseUrl ? baseUrl : undefined;
+    const rawBody = await response.text().catch(() => '');
+    const responseBody = rawBody.slice(0, 1200);
 
     if (!response.ok) {
-      const errText = await response.text().catch(() => '');
       return {
         ok: false,
         httpStatus: response.status,
+        endpoint: finalUrl,
+        responseBody,
+        authHeaderMasked,
         canonicalUrl,
         redirectedFrom,
         message: formatWordPressHttpError({
           siteName,
           baseUrl: canonicalUrl || baseUrl,
           status: response.status,
-          responseText: errText,
+          responseText: rawBody,
           action: 'connecting to site',
         }),
       };
     }
 
-    const user = (await response.json()) as {
+    const user = JSON.parse(rawBody) as {
       id?: number;
       name?: string;
       slug?: string;
@@ -166,7 +200,6 @@ export async function testWordPressConnection(site: {
         editPosts = roles.some((r) => PUBLISH_CAPABLE_ROLES.has(r) || r === 'contributor');
         publishPosts = roles.some((r) => PUBLISH_CAPABLE_ROLES.has(r));
       } else {
-        // Fallback: probe OPTIONS /wp-json/wp/v2/posts to verify POST permission
         try {
           const { response: optRes } = await safeFetch(`${canonicalUrl}/wp-json/wp/v2/posts`, {
             method: 'OPTIONS',
@@ -210,7 +243,10 @@ export async function testWordPressConnection(site: {
         capabilities,
         canonicalUrl,
         redirectedFrom,
-        httpStatus: 403,
+        httpStatus: response.status,
+        endpoint: finalUrl,
+        responseBody,
+        authHeaderMasked,
         message:
           `Authenticated on ${new URL(canonicalUrl).hostname} as "${displayName}"${roleNote}, ` +
           `but this user lacks required publishing capability (${missing.join(', ')}). ` +
@@ -226,12 +262,16 @@ export async function testWordPressConnection(site: {
       capabilities,
       canonicalUrl,
       redirectedFrom,
-      httpStatus: 200,
+      httpStatus: response.status,
+      endpoint: finalUrl,
+      responseBody,
+      authHeaderMasked,
       message: `Connected to ${new URL(canonicalUrl).hostname} as ${displayName}${roleNote} · edit_posts & publish_posts verified.${mediaNote}${redirectNote}`,
     };
   } catch (err) {
     return {
       ok: false,
+      authHeaderMasked,
       message: err instanceof Error ? err.message : 'Unable to reach WordPress site.',
     };
   }
@@ -332,13 +372,13 @@ export async function uploadImageToWordPress(
       }),
       uploadRes.status,
       site.name,
-      parsed.code
+      parsed.code,
+      text.slice(0, 1200)
     );
   }
 
   const uploaded = (await uploadRes.json()) as { id: number; source_url: string };
 
-  // Update alt text cleanly on the uploaded media item
   if (image.alt) {
     try {
       await safeFetch(`${baseUrl}/wp-json/wp/v2/media/${uploaded.id}`, {
@@ -446,7 +486,10 @@ export async function publishPostToWordPress(
     bodyPayload.tags = tagIds;
   }
 
-  const { response } = await safeFetch(`${baseUrl}/wp-json/wp/v2/posts`, {
+  const endpoint = `${baseUrl}/wp-json/wp/v2/posts`;
+  console.info(`[WP Publish] POST ${endpoint} | site="${site.name}" | ${formatMaskedAuthHeader(site.username, site.appPassword)}`);
+
+  const { response } = await safeFetch(endpoint, {
     method: 'POST',
     headers: {
       Authorization: authHeader,
@@ -470,7 +513,8 @@ export async function publishPostToWordPress(
       }),
       response.status,
       site.name,
-      parsed.code
+      parsed.code,
+      errText.slice(0, 1200)
     );
   }
 

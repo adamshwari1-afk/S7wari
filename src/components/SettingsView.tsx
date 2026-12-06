@@ -49,8 +49,23 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
   const [testingForm, setTestingForm] = useState(false);
   const [testingSiteId, setTestingSiteId] = useState<string | null>(null);
   const [verifyingAll, setVerifyingAll] = useState(false);
-  const [siteFeedback, setSiteFeedback] = useState<{ ok: boolean; message: string } | null>(null);
-  const [siteListFeedback, setSiteListFeedback] = useState<{ siteName: string; ok: boolean; message: string } | null>(null);
+  const [siteFeedback, setSiteFeedback] = useState<{
+    ok: boolean;
+    message: string;
+    httpStatus?: number;
+    endpoint?: string;
+    responseBody?: string;
+    authHeaderMasked?: string;
+  } | null>(null);
+  const [siteListFeedback, setSiteListFeedback] = useState<{
+    siteName: string;
+    ok: boolean;
+    message: string;
+    httpStatus?: number;
+    endpoint?: string;
+    responseBody?: string;
+    authHeaderMasked?: string;
+  } | null>(null);
 
   const [testingAi, setTestingAi] = useState(false);
   const [aiFeedback, setAiFeedback] = useState<{ ok: boolean; message: string } | null>(null);
@@ -94,7 +109,14 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
         username: form.username,
         appPassword: form.appPassword || undefined,
       });
-      setSiteFeedback({ ok: res.ok, message: res.message });
+      setSiteFeedback({
+        ok: res.ok,
+        message: res.message,
+        httpStatus: res.httpStatus,
+        endpoint: res.endpoint,
+        responseBody: res.responseBody,
+        authHeaderMasked: res.authHeaderMasked,
+      });
     } catch (err) {
       setSiteFeedback({ ok: false, message: err instanceof Error ? err.message : 'Test failed.' });
     } finally {
@@ -142,7 +164,15 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
     setSiteListFeedback(null);
     try {
       const res = await api.testSite({ siteId: site.id });
-      setSiteListFeedback({ siteName: site.name, ok: res.ok, message: res.message });
+      setSiteListFeedback({
+        siteName: site.name,
+        ok: res.ok,
+        message: res.message,
+        httpStatus: res.httpStatus,
+        endpoint: res.endpoint,
+        responseBody: res.responseBody,
+        authHeaderMasked: res.authHeaderMasked,
+      });
       onRefresh();
     } catch (err) {
       setSiteListFeedback({
@@ -270,20 +300,42 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
         {siteListFeedback && (
           <div
             role="status"
-            className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs font-medium ${
+            className={`space-y-2 rounded-xl border px-4 py-3 text-xs font-medium ${
               siteListFeedback.ok
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-300'
                 : 'border-red-200 bg-red-50 text-red-800 dark:border-red-500/25 dark:bg-red-500/10 dark:text-red-300'
             }`}
           >
-            {siteListFeedback.ok ? (
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-            ) : (
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="flex items-start gap-2.5">
+              {siteListFeedback.ok ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              )}
+              <span>
+                <strong className="font-semibold">{siteListFeedback.siteName}:</strong> {siteListFeedback.message}
+              </span>
+            </div>
+            {(siteListFeedback.httpStatus || siteListFeedback.authHeaderMasked || siteListFeedback.responseBody) && (
+              <div className="space-y-1 rounded-lg border border-black/10 bg-white/70 p-2.5 font-mono text-[11px] font-normal dark:border-white/10 dark:bg-[#0B0F1A]/80">
+                {siteListFeedback.httpStatus && (
+                  <div>
+                    <strong>Status:</strong> HTTP {siteListFeedback.httpStatus}
+                    {siteListFeedback.endpoint ? ` · GET ${siteListFeedback.endpoint}` : ''}
+                  </div>
+                )}
+                {siteListFeedback.authHeaderMasked && (
+                  <div className="break-all">
+                    <strong>Header:</strong> {siteListFeedback.authHeaderMasked}
+                  </div>
+                )}
+                {siteListFeedback.responseBody && (
+                  <div className="break-all">
+                    <strong>Response:</strong> {siteListFeedback.responseBody}
+                  </div>
+                )}
+              </div>
             )}
-            <span>
-              <strong className="font-semibold">{siteListFeedback.siteName}:</strong> {siteListFeedback.message}
-            </span>
           </div>
         )}
 
@@ -308,18 +360,40 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
 
             {siteFeedback && (
               <div
-                className={`flex items-center gap-2 rounded-xl border px-4 py-3 text-xs font-medium ${
+                className={`space-y-2 rounded-xl border px-4 py-3 text-xs font-medium ${
                   siteFeedback.ok
                     ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-300'
                     : 'border-red-200 bg-red-50 text-red-800 dark:border-red-500/25 dark:bg-red-500/10 dark:text-red-300'
                 }`}
               >
-                {siteFeedback.ok ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0" />
-                ) : (
-                  <AlertCircle className="h-4 w-4 shrink-0" />
+                <div className="flex items-start gap-2">
+                  {siteFeedback.ok ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                  ) : (
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  )}
+                  <span>{siteFeedback.message}</span>
+                </div>
+                {(siteFeedback.httpStatus || siteFeedback.authHeaderMasked || siteFeedback.responseBody) && (
+                  <div className="space-y-1 rounded-lg border border-black/10 bg-white/70 p-2.5 font-mono text-[11px] font-normal dark:border-white/10 dark:bg-[#0B0F1A]/80">
+                    {siteFeedback.httpStatus && (
+                      <div>
+                        <strong>Status:</strong> HTTP {siteFeedback.httpStatus}
+                        {siteFeedback.endpoint ? ` · GET ${siteFeedback.endpoint}` : ''}
+                      </div>
+                    )}
+                    {siteFeedback.authHeaderMasked && (
+                      <div className="break-all">
+                        <strong>Header:</strong> {siteFeedback.authHeaderMasked}
+                      </div>
+                    )}
+                    {siteFeedback.responseBody && (
+                      <div className="break-all">
+                        <strong>Response:</strong> {siteFeedback.responseBody}
+                      </div>
+                    )}
+                  </div>
                 )}
-                <span>{siteFeedback.message}</span>
               </div>
             )}
 
@@ -354,14 +428,14 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
 
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  WordPress username
+                  WordPress login username (not email/display name)
                 </label>
                 <input
                   type="text"
                   required
                   value={form.username}
                   onChange={(e) => setForm({ ...form, username: e.target.value })}
-                  placeholder="editor"
+                  placeholder="exact_wp_username"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-white/[0.1] dark:bg-[#0B0F1A] dark:text-white"
                 />
               </div>
@@ -529,6 +603,27 @@ export function SettingsView({ sites, status, authStatus, onRefresh }: SettingsV
                     >
                       {site.lastTestMessage}
                     </p>
+                  )}
+                  {(site.lastTestStatus !== undefined || site.lastAuthHeaderMasked || site.lastTestBody) && (
+                    <div className="mt-1.5 space-y-1 rounded-xl border border-slate-200/80 bg-slate-50/80 p-2.5 font-mono text-[11px] text-slate-600 dark:border-white/[0.08] dark:bg-[#0B0F1A] dark:text-slate-300">
+                      {site.lastTestStatus !== undefined && (
+                        <div>
+                          <strong className="text-slate-800 dark:text-slate-100">users/me status:</strong> HTTP {site.lastTestStatus}
+                          {' · '}
+                          <span>login user: &quot;{site.username.trim()}&quot;</span>
+                        </div>
+                      )}
+                      {site.lastAuthHeaderMasked && (
+                        <div className="break-all">
+                          <strong className="text-slate-800 dark:text-slate-100">Auth header:</strong> {site.lastAuthHeaderMasked}
+                        </div>
+                      )}
+                      {site.lastTestBody && (
+                        <div className="line-clamp-3 break-all">
+                          <strong className="text-slate-800 dark:text-slate-100">WP response:</strong> {site.lastTestBody}
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
 

@@ -29,6 +29,9 @@ export interface WordPressSite {
   lastTestedAt?: string;
   lastTestOk?: boolean;
   lastTestMessage?: string;
+  lastTestStatus?: number;
+  lastTestBody?: string;
+  lastAuthHeaderMasked?: string;
   lastWpUser?: string;
   lastCapabilities?: WordPressCapabilities;
   createdAt: string;

@@ -188,6 +188,9 @@ export const api = {
       canonicalUrl?: string;
       redirectedFrom?: string;
       httpStatus?: number;
+      endpoint?: string;
+      responseBody?: string;
+      authHeaderMasked?: string;
     }>('/api/sites/test', {
       method: 'POST',
       body: JSON.stringify(payload),

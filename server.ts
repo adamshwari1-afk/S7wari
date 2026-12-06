@@ -208,6 +208,9 @@ async function startServer(): Promise<void> {
               target.lastTestedAt = now;
               target.lastTestOk = result.ok;
               target.lastTestMessage = result.message;
+              target.lastTestStatus = result.httpStatus;
+              target.lastTestBody = result.responseBody;
+              target.lastAuthHeaderMasked = result.authHeaderMasked;
               target.lastWpUser = result.wpUser;
               target.lastCapabilities = result.capabilities;
             }
@@ -283,8 +286,8 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const parsedUrl = await assertSafeExternalUrl(rawUrl);
-      const cleanUrl = normalizeSiteUrl(parsedUrl.toString());
+      const cleanUrl = normalizeSiteUrl(rawUrl);
+      await assertSafeExternalUrl(cleanUrl);
       const now = new Date().toISOString();
 
       const testResult = await testWordPressConnection({
@@ -306,6 +309,9 @@ async function startServer(): Promise<void> {
         lastTestedAt: now,
         lastTestOk: testResult.ok,
         lastTestMessage: testResult.message,
+        lastTestStatus: testResult.httpStatus,
+        lastTestBody: testResult.responseBody,
+        lastAuthHeaderMasked: testResult.authHeaderMasked,
         lastWpUser: testResult.wpUser,
         lastCapabilities: testResult.capabilities,
         createdAt: now,
@@ -334,10 +340,10 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      let cleanUrl = existing.url;
-      if (body.url && body.url.trim() !== existing.url) {
-        const parsedUrl = await assertSafeExternalUrl(body.url.trim());
-        cleanUrl = normalizeSiteUrl(parsedUrl.toString());
+      let cleanUrl = normalizeSiteUrl(existing.url);
+      if (body.url && body.url.trim()) {
+        cleanUrl = normalizeSiteUrl(body.url);
+        await assertSafeExternalUrl(cleanUrl);
       }
 
       const nextName = body.name?.trim() || existing.name;
@@ -381,6 +387,9 @@ async function startServer(): Promise<void> {
           lastTestedAt: testResult ? new Date().toISOString() : current.lastTestedAt,
           lastTestOk: testResult ? testResult.ok : current.lastTestOk,
           lastTestMessage: testResult ? testResult.message : current.lastTestMessage,
+          lastTestStatus: testResult ? testResult.httpStatus : current.lastTestStatus,
+          lastTestBody: testResult ? testResult.responseBody : current.lastTestBody,
+          lastAuthHeaderMasked: testResult ? testResult.authHeaderMasked : current.lastAuthHeaderMasked,
           lastWpUser: testResult ? testResult.wpUser : current.lastWpUser,
           lastCapabilities: testResult ? testResult.capabilities : current.lastCapabilities,
           updatedAt: new Date().toISOString(),
@@ -447,7 +456,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      await assertSafeExternalUrl(creds.url);
+      await assertSafeExternalUrl(normalizeSiteUrl(creds.url));
       const testResult = await testWordPressConnection(creds);
 
       if (siteId) {
@@ -457,6 +466,9 @@ async function startServer(): Promise<void> {
             target.lastTestedAt = new Date().toISOString();
             target.lastTestOk = testResult.ok;
             target.lastTestMessage = testResult.message;
+            target.lastTestStatus = testResult.httpStatus;
+            target.lastTestBody = testResult.responseBody;
+            target.lastAuthHeaderMasked = testResult.authHeaderMasked;
             target.lastWpUser = testResult.wpUser;
             target.lastCapabilities = testResult.capabilities;
           }
@@ -840,6 +852,9 @@ async function startServer(): Promise<void> {
           target.lastTestedAt = new Date().toISOString();
           target.lastTestOk = connection.ok;
           target.lastTestMessage = connection.message;
+          target.lastTestStatus = connection.httpStatus;
+          target.lastTestBody = connection.responseBody;
+          target.lastAuthHeaderMasked = connection.authHeaderMasked;
           target.lastWpUser = connection.wpUser;
           target.lastCapabilities = connection.capabilities;
         }
@@ -851,7 +866,9 @@ async function startServer(): Promise<void> {
         throw new WordPressHttpError(
           connection.message,
           connection.httpStatus || 401,
-          site.name
+          site.name,
+          undefined,
+          connection.responseBody
         );
       }
 
@@ -1057,6 +1074,8 @@ async function startServer(): Promise<void> {
             target.lastTestedAt = new Date().toISOString();
             target.lastTestOk = false;
             target.lastTestMessage = msg;
+            target.lastTestStatus = err.status;
+            target.lastTestBody = err.responseBody ?? target.lastTestBody;
           }
         }).catch(() => {});
       }

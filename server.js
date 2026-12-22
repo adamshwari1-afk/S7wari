@@ -18,6 +18,7 @@ var DATA_DIR = process.env.DATA_DIR?.trim() ? path.resolve(process.env.DATA_DIR.
 var STORE_PATH = path.resolve(DATA_DIR, "s7wari.json");
 var DEFAULT_STORE = {
   owner: null,
+  users: [],
   sites: [],
   jobs: [],
   settings: {
@@ -40,6 +41,7 @@ async function readStore() {
     const parsed = JSON.parse(raw);
     return {
       owner: parsed.owner ?? null,
+      users: Array.isArray(parsed.users) ? parsed.users : [],
       sites: Array.isArray(parsed.sites) ? parsed.sites : [],
       jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
       settings: {
@@ -78,6 +80,11 @@ function toPublicSite(site) {
     lastTestedAt: site.lastTestedAt,
     lastTestOk: site.lastTestOk,
     lastTestMessage: site.lastTestMessage,
+    lastTestStatus: site.lastTestStatus,
+    lastTestBody: site.lastTestBody,
+    lastAuthHeaderMasked: site.lastAuthHeaderMasked,
+    lastWpUser: site.lastWpUser,
+    lastCapabilities: site.lastCapabilities,
     createdAt: site.createdAt,
     updatedAt: site.updatedAt
   };
@@ -126,15 +133,22 @@ async function getAuthStatus() {
     ownerEmail: store.owner?.email ?? null
   };
 }
+var EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+var AuthConflictError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "AuthConflictError";
+  }
+};
 async function claimInitialOwner(email, password) {
   if (isEnvOwnerConfigured()) {
     throw new Error("Owner credentials are managed by environment variables.");
   }
   const cleanEmail = email.trim().toLowerCase();
-  if (!cleanEmail || !cleanEmail.includes("@")) {
+  if (!cleanEmail || cleanEmail.length > 254 || !EMAIL_REGEX.test(cleanEmail)) {
     throw new Error("Please enter a valid email address.");
   }
-  if (password.length < 8) {
+  if (password.length < 8 || password.length > 256) {
     throw new Error("Password must be at least 8 characters long.");
   }
   await updateStore((draft) => {
@@ -151,50 +165,123 @@ async function claimInitialOwner(email, password) {
   });
   return { token: signSessionToken(cleanEmail), email: cleanEmail };
 }
+async function registerUser(email, password) {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || cleanEmail.length > 254 || !EMAIL_REGEX.test(cleanEmail)) {
+    throw new Error("Please enter a valid email address.");
+  }
+  if (password.length < 8 || password.length > 256) {
+    throw new Error("Password must be at least 8 characters long.");
+  }
+  await updateStore((draft) => {
+    const envEmail = isEnvOwnerConfigured() ? process.env.OWNER_EMAIL?.trim().toLowerCase() || "" : "";
+    const existingUsers = draft.users ?? [];
+    const existsInEnv = Boolean(envEmail && timingSafeTextEqual(cleanEmail, envEmail));
+    const existsAsOwner = Boolean(draft.owner && timingSafeTextEqual(cleanEmail, draft.owner.email.toLowerCase()));
+    const existsInUsers = existingUsers.some((user) => timingSafeTextEqual(cleanEmail, user.email.toLowerCase()));
+    if (existsInEnv || existsAsOwner || existsInUsers) {
+      throw new AuthConflictError("An account with this email already exists. Please sign in.");
+    }
+    const { hash, salt } = hashPassword(password);
+    draft.users = [
+      ...existingUsers,
+      {
+        email: cleanEmail,
+        passwordHash: hash,
+        salt,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      }
+    ];
+  });
+  return { token: signSessionToken(cleanEmail), email: cleanEmail };
+}
 async function authenticateOwner(email, password) {
   const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !password) return null;
   if (isEnvOwnerConfigured()) {
     const envPass = process.env.OWNER_PASSWORD.trim();
     const envEmail = (process.env.OWNER_EMAIL?.trim() || "").toLowerCase();
     const emailOk = envEmail ? timingSafeTextEqual(cleanEmail, envEmail) : cleanEmail.length > 0;
     const passOk = timingSafeTextEqual(password, envPass);
-    if (!emailOk || !passOk) return null;
-    const resolvedEmail = envEmail || cleanEmail;
-    return { token: signSessionToken(resolvedEmail), email: resolvedEmail };
+    if (emailOk && passOk) {
+      const resolvedEmail = envEmail || cleanEmail;
+      return { token: signSessionToken(resolvedEmail), email: resolvedEmail };
+    }
   }
   const store = await readStore();
-  if (!store.owner) return null;
-  if (!timingSafeTextEqual(cleanEmail, store.owner.email.toLowerCase())) return null;
-  if (!verifyPassword(password, store.owner.passwordHash, store.owner.salt)) return null;
-  return { token: signSessionToken(store.owner.email), email: store.owner.email };
-}
-async function updateOwnerCredentials(currentPassword, newEmail, newPassword) {
-  if (isEnvOwnerConfigured()) {
-    throw new Error("Credentials are managed via environment secrets and cannot be changed in the UI.");
+  if (store.owner && timingSafeTextEqual(cleanEmail, store.owner.email.toLowerCase()) && verifyPassword(password, store.owner.passwordHash, store.owner.salt)) {
+    return { token: signSessionToken(store.owner.email), email: store.owner.email };
   }
-  const cleanEmail = newEmail.trim().toLowerCase();
-  if (!cleanEmail || !cleanEmail.includes("@")) {
+  for (const user of store.users ?? []) {
+    if (timingSafeTextEqual(cleanEmail, user.email.toLowerCase()) && verifyPassword(password, user.passwordHash, user.salt)) {
+      return { token: signSessionToken(user.email), email: user.email };
+    }
+  }
+  return null;
+}
+async function updateOwnerCredentials(currentPassword, newEmail, newPassword, actingEmail) {
+  const cleanNewEmail = newEmail.trim().toLowerCase();
+  if (!cleanNewEmail || cleanNewEmail.length > 254 || !EMAIL_REGEX.test(cleanNewEmail)) {
     throw new Error("Please enter a valid email address.");
   }
-  if (newPassword && newPassword.length < 8) {
+  if (newPassword && (newPassword.length < 8 || newPassword.length > 256)) {
     throw new Error("New password must be at least 8 characters long.");
   }
+  const envEmail = isEnvOwnerConfigured() ? process.env.OWNER_EMAIL?.trim().toLowerCase() || "" : "";
+  const cleanActing = actingEmail?.trim().toLowerCase() || "";
+  if (isEnvOwnerConfigured() && (!cleanActing || !envEmail || timingSafeTextEqual(cleanActing, envEmail))) {
+    throw new Error("Credentials are managed via environment secrets and cannot be changed in the UI.");
+  }
   await updateStore((draft) => {
+    const users = draft.users ?? [];
+    const userIndex = cleanActing ? users.findIndex((u) => timingSafeTextEqual(cleanActing, u.email.toLowerCase())) : -1;
+    if (userIndex >= 0) {
+      const currentUser = users[userIndex];
+      if (!verifyPassword(currentPassword, currentUser.passwordHash, currentUser.salt)) {
+        throw new Error("Current password is incorrect.");
+      }
+      const conflictWithOwner = Boolean(
+        draft.owner && timingSafeTextEqual(cleanNewEmail, draft.owner.email.toLowerCase())
+      );
+      const conflictWithOtherUser = users.some(
+        (u, idx) => idx !== userIndex && timingSafeTextEqual(cleanNewEmail, u.email.toLowerCase())
+      );
+      const conflictWithEnv = Boolean(envEmail && timingSafeTextEqual(cleanNewEmail, envEmail));
+      if (conflictWithOwner || conflictWithOtherUser || conflictWithEnv) {
+        throw new Error("That email is already used by another account.");
+      }
+      const nextCreds2 = newPassword ? hashPassword(newPassword) : { hash: currentUser.passwordHash, salt: currentUser.salt };
+      users[userIndex] = {
+        email: cleanNewEmail,
+        passwordHash: nextCreds2.hash,
+        salt: nextCreds2.salt,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      draft.users = users;
+      return;
+    }
+    if (isEnvOwnerConfigured()) {
+      throw new Error("Credentials are managed via environment secrets and cannot be changed in the UI.");
+    }
     if (!draft.owner) {
       throw new Error("Owner account is not initialized.");
     }
     if (!verifyPassword(currentPassword, draft.owner.passwordHash, draft.owner.salt)) {
       throw new Error("Current password is incorrect.");
     }
+    const conflictWithUsers = users.some((u) => timingSafeTextEqual(cleanNewEmail, u.email.toLowerCase()));
+    if (conflictWithUsers) {
+      throw new Error("That email is already used by another account.");
+    }
     const nextCreds = newPassword ? hashPassword(newPassword) : { hash: draft.owner.passwordHash, salt: draft.owner.salt };
     draft.owner = {
-      email: cleanEmail,
+      email: cleanNewEmail,
       passwordHash: nextCreds.hash,
       salt: nextCreds.salt,
       updatedAt: (/* @__PURE__ */ new Date()).toISOString()
     };
   });
-  return { email: cleanEmail };
+  return { email: cleanNewEmail };
 }
 function signSessionToken(email) {
   const payload = Buffer.from(
@@ -1364,9 +1451,10 @@ async function safeFetch(rawUrl, options = {}) {
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let res;
     try {
+      const requestHeaders = new Headers(options.headers);
       res = await fetch(currentUrl, {
         method: options.method ?? "GET",
-        headers: options.headers,
+        headers: requestHeaders,
         body: options.body,
         redirect: "manual",
         signal: controller.signal
@@ -1384,7 +1472,17 @@ async function safeFetch(rawUrl, options = {}) {
       if (!location) {
         return { response: res, finalUrl: currentUrl };
       }
-      currentUrl = new URL(location, currentUrl).toString();
+      const nextUrl = new URL(location, currentUrl);
+      const prevUrl = new URL(currentUrl);
+      const hasAuthHeader = Boolean(
+        options.headers && Object.keys(options.headers).some((k) => k.toLowerCase() === "authorization")
+      );
+      if (hasAuthHeader && prevUrl.protocol === "https:" && nextUrl.protocol === "http:") {
+        throw new Error(
+          `Refused insecure redirect from ${prevUrl.origin} to ${nextUrl.origin} while sending credentials. Update the site URL to https://.`
+        );
+      }
+      currentUrl = nextUrl.toString();
       continue;
     }
     return { response: res, finalUrl: currentUrl };
@@ -2448,59 +2546,208 @@ async function scrapeArticle(inputUrl) {
 }
 
 // server/lib/wordpress.ts
+var WordPressHttpError = class extends Error {
+  constructor(message, status, siteName, wpCode, responseBody) {
+    super(message);
+    this.name = "WordPressHttpError";
+    this.status = status;
+    this.siteName = siteName;
+    this.wpCode = wpCode;
+    this.responseBody = responseBody;
+  }
+};
 function normalizeSiteUrl(rawUrl) {
-  const parsed = new URL(rawUrl.trim());
-  return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+  let trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol === "http:") {
+    parsed.protocol = "https:";
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "").replace(/\/(wp-admin|wp-login\.php|wp-json(?:\/.*)?)$/i, "");
+  return parsed.origin + cleanPath;
 }
 function buildAuthHeader(username, appPassword) {
-  const token = Buffer.from(`${username}:${appPassword}`, "utf8").toString("base64");
+  const cleanUser = username.trim();
+  const cleanPass = appPassword.trim();
+  const token = Buffer.from(`${cleanUser}:${cleanPass}`, "utf8").toString("base64");
   return `Basic ${token}`;
 }
+function formatMaskedAuthHeader(username, appPassword) {
+  const cleanUser = username.trim();
+  const cleanPass = appPassword.trim();
+  const token = Buffer.from(`${cleanUser}:${cleanPass}`, "utf8").toString("base64");
+  const maskedToken = token.length > 12 ? `${token.slice(0, 6)}...${token.slice(-4)}` : "***";
+  const maskedPass = cleanPass.length > 4 ? `${cleanPass.slice(0, 2)}${"*".repeat(Math.min(12, Math.max(4, cleanPass.length - 4)))}${cleanPass.slice(-2)}` : "****";
+  return `Authorization: Basic ${maskedToken} [base64("${cleanUser}:${maskedPass}"), passLen=${cleanPass.length}]`;
+}
+function parseWpErrorBody(text) {
+  try {
+    const parsed = JSON.parse(text);
+    return {
+      code: typeof parsed.code === "string" ? parsed.code : void 0,
+      message: typeof parsed.message === "string" ? parsed.message : void 0
+    };
+  } catch {
+    return {};
+  }
+}
+function formatWordPressHttpError(params) {
+  const { siteName, baseUrl, status, responseText, action } = params;
+  const parsed = parseWpErrorBody(responseText);
+  const wpCode = parsed.code;
+  const wpMsg = parsed.message || responseText.replace(/\s+/g, " ").trim().slice(0, 220);
+  const host = (() => {
+    try {
+      return new URL(baseUrl).hostname;
+    } catch {
+      return baseUrl;
+    }
+  })();
+  const label = siteName ? `"${siteName}" (${host})` : host;
+  if (status === 401) {
+    return `Site ${label} failed while ${action} (HTTP 401${wpCode ? ` \xB7 ${wpCode}` : ""}): ${wpMsg || "Unauthorized"}. Likely causes: (1) Application Password is expired, revoked, or mistyped, (2) email/display name was entered instead of the WordPress login username, (3) server/Apache/LiteSpeed/.htaccess is stripping the Authorization header (add CGIPassAuth On / SetEnvIf Authorization), or (4) an HTTP\u2192HTTPS / www redirect dropped credentials.`;
+  }
+  if (status === 403) {
+    return `Site ${label} blocked ${action} (HTTP 403${wpCode ? ` \xB7 ${wpCode}` : ""}): ${wpMsg || "Forbidden"}. Likely causes: (1) WordPress user role lacks edit_posts/publish_posts permission (must be Author, Editor, or Administrator), (2) a security plugin (Wordfence, Solid Security, Disable REST API) or WAF is blocking POST /wp-json/wp/v2/posts, or (3) Application Passwords are disabled.`;
+  }
+  if (status === 404) {
+    return `Site ${label} returned HTTP 404 while ${action}: WordPress REST API (/wp-json/wp/v2) was not found. Check WordPress Permalinks and Site URL.`;
+  }
+  return `Site ${label} failed while ${action} (HTTP ${status}${wpCode ? ` \xB7 ${wpCode}` : ""}): ${wpMsg || "Request rejected"}`;
+}
+var PUBLISH_CAPABLE_ROLES = /* @__PURE__ */ new Set(["administrator", "editor", "author"]);
 async function testWordPressConnection(site) {
+  const siteName = site.name?.trim() || "";
+  const authHeader = buildAuthHeader(site.username, site.appPassword);
+  const authHeaderMasked = formatMaskedAuthHeader(site.username, site.appPassword);
   try {
     const baseUrl = normalizeSiteUrl(site.url);
     const endpoint = `${baseUrl}/wp-json/wp/v2/users/me?context=edit`;
-    const { response } = await safeFetch(endpoint, {
+    console.info(`[WP Auth] GET ${endpoint} | site="${siteName || baseUrl}" | ${authHeaderMasked}`);
+    const { response, finalUrl } = await safeFetch(endpoint, {
+      method: "GET",
       headers: {
-        Authorization: buildAuthHeader(site.username, site.appPassword),
+        Authorization: authHeader,
         Accept: "application/json"
       },
       timeoutMs: 15e3
     });
-    if (response.status === 401 || response.status === 403) {
-      return {
-        ok: false,
-        message: "Authentication failed. Check your WordPress username and Application Password."
-      };
-    }
-    if (response.status === 404) {
-      return {
-        ok: false,
-        message: "WordPress REST API (/wp-json/wp/v2) was not found at this URL."
-      };
-    }
+    const canonicalUrl = finalUrl.replace(/\/wp-json\/wp\/v2\/users\/me(?:\?.*)?$/i, "").replace(/\/+$/, "");
+    const redirectedFrom = canonicalUrl !== baseUrl ? baseUrl : void 0;
+    const rawBody = await response.text().catch(() => "");
+    const responseBody = rawBody.slice(0, 1200);
     if (!response.ok) {
       return {
         ok: false,
-        message: `WordPress returned HTTP ${response.status}.`
+        httpStatus: response.status,
+        endpoint: finalUrl,
+        responseBody,
+        authHeaderMasked,
+        canonicalUrl,
+        redirectedFrom,
+        message: formatWordPressHttpError({
+          siteName,
+          baseUrl: canonicalUrl || baseUrl,
+          status: response.status,
+          responseText: rawBody,
+          action: "connecting to site"
+        })
       };
     }
-    const user = await response.json();
-    const displayName = user.name || user.slug || site.username;
+    const user = JSON.parse(rawBody);
+    const displayName = user.username || user.name || user.slug || site.username.trim();
+    const roles = Array.isArray(user.roles) ? user.roles.map((r) => String(r).toLowerCase()) : [];
+    const mergedCaps = {
+      ...user.extra_capabilities ?? {},
+      ...user.capabilities ?? {}
+    };
+    const hasCapsObject = Object.keys(mergedCaps).length > 0;
+    let editPosts = Boolean(mergedCaps.edit_posts || mergedCaps.create_posts);
+    let publishPosts = Boolean(mergedCaps.publish_posts);
+    const uploadFiles = Boolean(mergedCaps.upload_files);
+    if (!hasCapsObject) {
+      if (roles.length > 0) {
+        editPosts = roles.some((r) => PUBLISH_CAPABLE_ROLES.has(r) || r === "contributor");
+        publishPosts = roles.some((r) => PUBLISH_CAPABLE_ROLES.has(r));
+      } else {
+        try {
+          const { response: optRes } = await safeFetch(`${canonicalUrl}/wp-json/wp/v2/posts`, {
+            method: "OPTIONS",
+            headers: {
+              Authorization: authHeader,
+              Accept: "application/json"
+            },
+            timeoutMs: 1e4
+          });
+          const allowHeader = optRes.headers.get("allow") || optRes.headers.get("access-control-allow-methods") || "";
+          const schemaText = await optRes.text().catch(() => "");
+          const allowsPost = /\bPOST\b/i.test(allowHeader) || /"methods"\s*:\s*\[[^\]]*"POST"/i.test(schemaText);
+          editPosts = allowsPost;
+          publishPosts = allowsPost;
+        } catch {
+        }
+      }
+    }
+    const capabilities = {
+      editPosts,
+      publishPosts,
+      uploadFiles
+    };
+    const roleNote = roles.length > 0 ? ` (role: ${roles.join(", ")})` : "";
+    const redirectNote = redirectedFrom ? ` Note: ${redirectedFrom} redirects to ${canonicalUrl} \u2014 update the saved Site URL to ${canonicalUrl} so POST requests do not lose auth headers.` : "";
+    if (!editPosts || !publishPosts) {
+      const missing = [];
+      if (!editPosts) missing.push("edit_posts");
+      if (!publishPosts) missing.push("publish_posts");
+      return {
+        ok: false,
+        wpUser: displayName,
+        roles,
+        capabilities,
+        canonicalUrl,
+        redirectedFrom,
+        httpStatus: response.status,
+        endpoint: finalUrl,
+        responseBody,
+        authHeaderMasked,
+        message: `Authenticated on ${new URL(canonicalUrl).hostname} as "${displayName}"${roleNote}, but this user lacks required publishing capability (${missing.join(", ")}). In WordPress Admin \u2192 Users, change this user's role to Author, Editor, or Administrator.${redirectNote}`
+      };
+    }
+    const mediaNote = uploadFiles ? "" : " (Warning: missing upload_files capability for images.)";
     return {
       ok: true,
       wpUser: displayName,
-      message: `Connected to ${new URL(baseUrl).hostname} as ${displayName}.`
+      roles,
+      capabilities,
+      canonicalUrl,
+      redirectedFrom,
+      httpStatus: response.status,
+      endpoint: finalUrl,
+      responseBody,
+      authHeaderMasked,
+      message: `Connected to ${new URL(canonicalUrl).hostname} as ${displayName}${roleNote} \xB7 edit_posts & publish_posts verified.${mediaNote}${redirectNote}`
     };
   } catch (err) {
     return {
       ok: false,
+      authHeaderMasked,
       message: err instanceof Error ? err.message : "Unable to reach WordPress site."
     };
   }
 }
-async function uploadImageToWordPress(site, image, slugPrefix, index) {
-  const baseUrl = normalizeSiteUrl(site.url);
+async function resolveCanonicalWordPressBaseUrl(site) {
+  const fallbackBase = normalizeSiteUrl(site.url);
+  const connection = await testWordPressConnection(site);
+  return {
+    baseUrl: connection.canonicalUrl || fallbackBase,
+    connection
+  };
+}
+async function uploadImageToWordPress(site, image, slugPrefix, index, canonicalBaseUrl) {
+  const baseUrl = canonicalBaseUrl || normalizeSiteUrl(site.url);
+  const authHeader = buildAuthHeader(site.username, site.appPassword);
   let contentType = "image/jpeg";
   let buffer;
   const dataUrlMatch = image.sourceUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif|avif));base64,([A-Za-z0-9+/=]+)$/i);
@@ -2545,7 +2792,7 @@ async function uploadImageToWordPress(site, image, slugPrefix, index) {
   const { response: uploadRes } = await safeFetch(`${baseUrl}/wp-json/wp/v2/media`, {
     method: "POST",
     headers: {
-      Authorization: buildAuthHeader(site.username, site.appPassword),
+      Authorization: authHeader,
       "Content-Disposition": `attachment; filename="${filename}"`,
       "Content-Type": contentType,
       Accept: "application/json"
@@ -2554,8 +2801,21 @@ async function uploadImageToWordPress(site, image, slugPrefix, index) {
     timeoutMs: 3e4
   });
   if (!uploadRes.ok) {
-    const text = await uploadRes.text();
-    throw new Error(`WordPress Media upload failed (${uploadRes.status}): ${text.slice(0, 180)}`);
+    const text = await uploadRes.text().catch(() => "");
+    const parsed = parseWpErrorBody(text);
+    throw new WordPressHttpError(
+      formatWordPressHttpError({
+        siteName: site.name,
+        baseUrl,
+        status: uploadRes.status,
+        responseText: text,
+        action: "uploading media"
+      }),
+      uploadRes.status,
+      site.name,
+      parsed.code,
+      text.slice(0, 1200)
+    );
   }
   const uploaded = await uploadRes.json();
   if (image.alt) {
@@ -2563,7 +2823,7 @@ async function uploadImageToWordPress(site, image, slugPrefix, index) {
       await safeFetch(`${baseUrl}/wp-json/wp/v2/media/${uploaded.id}`, {
         method: "POST",
         headers: {
-          Authorization: buildAuthHeader(site.username, site.appPassword),
+          Authorization: authHeader,
           "Content-Type": "application/json",
           Accept: "application/json"
         },
@@ -2575,10 +2835,10 @@ async function uploadImageToWordPress(site, image, slugPrefix, index) {
   }
   return { id: uploaded.id, sourceUrl: uploaded.source_url };
 }
-async function resolveOrCreateTerm(site, taxonomy, name) {
+async function resolveOrCreateTerm(site, taxonomy, name, canonicalBaseUrl) {
   const cleanName = name.trim();
   if (!cleanName) return null;
-  const baseUrl = normalizeSiteUrl(site.url);
+  const baseUrl = canonicalBaseUrl || normalizeSiteUrl(site.url);
   const authHeader = buildAuthHeader(site.username, site.appPassword);
   try {
     const searchUrl = `${baseUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(cleanName)}&per_page=5`;
@@ -2611,12 +2871,12 @@ async function resolveOrCreateTerm(site, taxonomy, name) {
   return null;
 }
 async function publishPostToWordPress(site, params) {
-  const baseUrl = normalizeSiteUrl(site.url);
+  const baseUrl = params.canonicalBaseUrl || normalizeSiteUrl(site.url);
   const authHeader = buildAuthHeader(site.username, site.appPassword);
-  const categoryId = await resolveOrCreateTerm(site, "categories", params.categoryName);
+  const categoryId = await resolveOrCreateTerm(site, "categories", params.categoryName, baseUrl);
   const tagIds = [];
   for (const tag of params.tagNames.slice(0, 6)) {
-    const id = await resolveOrCreateTerm(site, "tags", tag);
+    const id = await resolveOrCreateTerm(site, "tags", tag, baseUrl);
     if (id !== null) tagIds.push(id);
   }
   const bodyPayload = {
@@ -2635,7 +2895,9 @@ async function publishPostToWordPress(site, params) {
   if (tagIds.length > 0) {
     bodyPayload.tags = tagIds;
   }
-  const { response } = await safeFetch(`${baseUrl}/wp-json/wp/v2/posts`, {
+  const endpoint = `${baseUrl}/wp-json/wp/v2/posts`;
+  console.info(`[WP Publish] POST ${endpoint} | site="${site.name}" | ${formatMaskedAuthHeader(site.username, site.appPassword)}`);
+  const { response } = await safeFetch(endpoint, {
     method: "POST",
     headers: {
       Authorization: authHeader,
@@ -2646,8 +2908,21 @@ async function publishPostToWordPress(site, params) {
     timeoutMs: 25e3
   });
   if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`WordPress post creation failed (HTTP ${response.status}): ${errText.slice(0, 220)}`);
+    const errText = await response.text().catch(() => "");
+    const parsed = parseWpErrorBody(errText);
+    throw new WordPressHttpError(
+      formatWordPressHttpError({
+        siteName: site.name,
+        baseUrl,
+        status: response.status,
+        responseText: errText,
+        action: "creating post"
+      }),
+      response.status,
+      site.name,
+      parsed.code,
+      errText.slice(0, 1200)
+    );
   }
   const created = await response.json();
   return {
@@ -2709,6 +2984,20 @@ async function startServer() {
       res.status(400).json({ error: err instanceof Error ? err.message : "Setup failed." });
     }
   });
+  app.post("/api/auth/register", async (req, res) => {
+    try {
+      const { email, password } = req.body;
+      if (!email || !password) {
+        res.status(400).json({ error: "Email and password are required." });
+        return;
+      }
+      const result = await registerUser(email, password);
+      res.json(result);
+    } catch (err) {
+      const status = err instanceof AuthConflictError ? 409 : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : "Account registration failed." });
+    }
+  });
   app.post("/api/auth/login", async (req, res) => {
     try {
       const { email, password } = req.body;
@@ -2738,22 +3027,61 @@ async function startServer() {
         res.status(400).json({ error: "Current password and email are required." });
         return;
       }
-      const updated = await updateOwnerCredentials(currentPassword, newEmail, newPassword?.trim() || void 0);
+      const actingEmail = req.userEmail;
+      const updated = await updateOwnerCredentials(
+        currentPassword,
+        newEmail,
+        newPassword?.trim() || void 0,
+        actingEmail
+      );
       res.json(updated);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : "Could not update credentials." });
     }
   });
-  app.get("/api/status", requireAuth, async (_req, res) => {
+  app.get("/api/status", requireAuth, async (req, res) => {
     try {
-      const store = await readStore();
-      const connectedSites = store.sites.filter((s) => s.lastTestOk).length;
+      const verifyRequested = req.query.verify === "1" || req.query.verify === "true";
+      let store = await readStore();
+      const sitesToVerify = store.sites.filter(
+        (site) => verifyRequested || site.lastCapabilities === void 0
+      );
+      if (sitesToVerify.length > 0) {
+        const results = await Promise.all(
+          sitesToVerify.map(async (site) => ({
+            id: site.id,
+            result: await testWordPressConnection(site)
+          }))
+        );
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        await updateStore((draft) => {
+          for (const { id, result } of results) {
+            const target = draft.sites.find((s) => s.id === id);
+            if (target) {
+              target.lastTestedAt = now;
+              target.lastTestOk = result.ok;
+              target.lastTestMessage = result.message;
+              target.lastTestStatus = result.httpStatus;
+              target.lastTestBody = result.responseBody;
+              target.lastAuthHeaderMasked = result.authHeaderMasked;
+              target.lastWpUser = result.wpUser;
+              target.lastCapabilities = result.capabilities;
+            }
+          }
+        });
+        store = await readStore();
+      }
+      const connectedSites = store.sites.filter(
+        (s) => s.lastTestOk === true && Boolean(s.lastCapabilities?.editPosts) && Boolean(s.lastCapabilities?.publishPosts)
+      ).length;
+      const failedSites = store.sites.filter((s) => s.lastTestOk === false).length;
       res.json({
         aiConnected: isAiConfigured(),
         aiModel: PRIMARY_MODEL,
         activeSitesCount: store.sites.length,
         connectedSitesCount: connectedSites,
-        wordpressConnected: store.sites.length > 0 && (connectedSites > 0 || store.sites.some((s) => Boolean(s.appPassword))),
+        failedSitesCount: failedSites,
+        wordpressConnected: store.sites.length > 0 && connectedSites === store.sites.length,
         editorialTone: store.settings.editorialTone
       });
     } catch (err) {
@@ -2799,9 +3127,15 @@ async function startServer() {
         res.status(400).json({ error: "Site name, URL, username, and Application Password are required." });
         return;
       }
-      const parsedUrl = await assertSafeExternalUrl(rawUrl);
-      const cleanUrl = parsedUrl.origin + parsedUrl.pathname.replace(/\/+$/, "");
+      const cleanUrl = normalizeSiteUrl(rawUrl);
+      await assertSafeExternalUrl(cleanUrl);
       const now = (/* @__PURE__ */ new Date()).toISOString();
+      const testResult = await testWordPressConnection({
+        name,
+        url: cleanUrl,
+        username,
+        appPassword
+      });
       const site = {
         id: crypto2.randomUUID(),
         name,
@@ -2811,6 +3145,14 @@ async function startServer() {
         language,
         targetWordsPerPage,
         minTotalWords,
+        lastTestedAt: now,
+        lastTestOk: testResult.ok,
+        lastTestMessage: testResult.message,
+        lastTestStatus: testResult.httpStatus,
+        lastTestBody: testResult.responseBody,
+        lastAuthHeaderMasked: testResult.authHeaderMasked,
+        lastWpUser: testResult.wpUser,
+        lastCapabilities: testResult.capabilities,
         createdAt: now,
         updatedAt: now
       };
@@ -2826,24 +3168,48 @@ async function startServer() {
     try {
       const siteId = req.params.id;
       const body = req.body;
+      const storeBefore = await readStore();
+      const existing = storeBefore.sites.find((s) => s.id === siteId);
+      if (!existing) {
+        res.status(404).json({ error: "WordPress destination not found." });
+        return;
+      }
+      let cleanUrl = normalizeSiteUrl(existing.url);
+      if (body.url && body.url.trim()) {
+        cleanUrl = normalizeSiteUrl(body.url);
+        await assertSafeExternalUrl(cleanUrl);
+      }
+      const nextName = body.name?.trim() || existing.name;
+      const nextUsername = body.username?.trim() || existing.username;
+      const nextAppPassword = body.appPassword && body.appPassword.trim() ? body.appPassword.trim() : existing.appPassword;
+      const credentialsChanged = cleanUrl !== existing.url || nextUsername !== existing.username || nextAppPassword !== existing.appPassword;
+      const testResult = credentialsChanged || existing.lastCapabilities === void 0 ? await testWordPressConnection({
+        name: nextName,
+        url: cleanUrl,
+        username: nextUsername,
+        appPassword: nextAppPassword
+      }) : null;
       const updated = await updateStore(async (draft) => {
         const idx = draft.sites.findIndex((s) => s.id === siteId);
         if (idx === -1) return null;
-        const existing = draft.sites[idx];
-        let cleanUrl = existing.url;
-        if (body.url && body.url.trim() !== existing.url) {
-          const parsedUrl = await assertSafeExternalUrl(body.url.trim());
-          cleanUrl = parsedUrl.origin + parsedUrl.pathname.replace(/\/+$/, "");
-        }
+        const current = draft.sites[idx];
         const next = {
-          ...existing,
-          name: body.name?.trim() || existing.name,
+          ...current,
+          name: nextName,
           url: cleanUrl,
-          username: body.username?.trim() || existing.username,
-          appPassword: body.appPassword && body.appPassword.trim() ? body.appPassword.trim() : existing.appPassword,
-          language: body.language?.trim() || existing.language,
-          targetWordsPerPage: body.targetWordsPerPage ? Math.min(800, Math.max(150, Number(body.targetWordsPerPage))) : existing.targetWordsPerPage,
-          minTotalWords: body.minTotalWords ? Math.min(3e3, Math.max(300, Number(body.minTotalWords))) : existing.minTotalWords,
+          username: nextUsername,
+          appPassword: nextAppPassword,
+          language: body.language?.trim() || current.language,
+          targetWordsPerPage: body.targetWordsPerPage ? Math.min(800, Math.max(150, Number(body.targetWordsPerPage))) : current.targetWordsPerPage,
+          minTotalWords: body.minTotalWords ? Math.min(3e3, Math.max(300, Number(body.minTotalWords))) : current.minTotalWords,
+          lastTestedAt: testResult ? (/* @__PURE__ */ new Date()).toISOString() : current.lastTestedAt,
+          lastTestOk: testResult ? testResult.ok : current.lastTestOk,
+          lastTestMessage: testResult ? testResult.message : current.lastTestMessage,
+          lastTestStatus: testResult ? testResult.httpStatus : current.lastTestStatus,
+          lastTestBody: testResult ? testResult.responseBody : current.lastTestBody,
+          lastAuthHeaderMasked: testResult ? testResult.authHeaderMasked : current.lastAuthHeaderMasked,
+          lastWpUser: testResult ? testResult.wpUser : current.lastWpUser,
+          lastCapabilities: testResult ? testResult.capabilities : current.lastCapabilities,
           updatedAt: (/* @__PURE__ */ new Date()).toISOString()
         };
         draft.sites[idx] = next;
@@ -2873,7 +3239,7 @@ async function startServer() {
   });
   app.post("/api/sites/test", requireAuth, async (req, res) => {
     try {
-      const { siteId, url, username, appPassword } = req.body;
+      const { siteId, name, url, username, appPassword } = req.body;
       let creds = null;
       if (siteId) {
         const store = await readStore();
@@ -2883,18 +3249,19 @@ async function startServer() {
           return;
         }
         creds = {
+          name: name?.trim() || saved.name,
           url: url?.trim() || saved.url,
           username: username?.trim() || saved.username,
           appPassword: appPassword?.trim() || saved.appPassword
         };
       } else if (url && username && appPassword) {
-        creds = { url: url.trim(), username: username.trim(), appPassword: appPassword.trim() };
+        creds = { name: name?.trim(), url: url.trim(), username: username.trim(), appPassword: appPassword.trim() };
       }
       if (!creds) {
         res.status(400).json({ error: "Site URL, username, and Application Password are required." });
         return;
       }
-      await assertSafeExternalUrl(creds.url);
+      await assertSafeExternalUrl(normalizeSiteUrl(creds.url));
       const testResult = await testWordPressConnection(creds);
       if (siteId) {
         await updateStore((draft) => {
@@ -2903,6 +3270,11 @@ async function startServer() {
             target.lastTestedAt = (/* @__PURE__ */ new Date()).toISOString();
             target.lastTestOk = testResult.ok;
             target.lastTestMessage = testResult.message;
+            target.lastTestStatus = testResult.httpStatus;
+            target.lastTestBody = testResult.responseBody;
+            target.lastAuthHeaderMasked = testResult.authHeaderMasked;
+            target.lastWpUser = testResult.wpUser;
+            target.lastCapabilities = testResult.capabilities;
           }
         });
       }
@@ -3151,9 +3523,12 @@ async function startServer() {
     const emitStage = (stage, state, detail) => {
       sendSse(res, "stage", { stage, state, detail });
     };
+    let activeStage = "uploading_images";
+    let resolvedSiteId = null;
     try {
       const {
         jobId,
+        siteId,
         publishStatus,
         title,
         pages,
@@ -3181,22 +3556,56 @@ async function startServer() {
         res.end();
         return;
       }
-      const site = store.sites.find((s) => s.id === existingJob.siteId);
+      const targetSiteId = siteId?.trim() || existingJob.siteId;
+      const site = store.sites.find((s) => s.id === targetSiteId);
       if (!site) {
         sendSse(res, "error", { message: "Destination WordPress site no longer exists. Check Settings." });
         res.end();
         return;
       }
+      resolvedSiteId = site.id;
       const targetStatus = publishStatus === "draft" ? "draft" : "publish";
       const activeTitle = (title ?? existingJob.title).trim() || existingJob.title;
       const activeSeo = seo ?? existingJob.seo;
       const activePages = Array.isArray(pages) && pages.length > 0 ? pages : existingJob.pages;
-      const activeImages = Array.isArray(images) ? images : existingJob.images;
+      const switchedSite = site.id !== existingJob.siteId;
+      const rawImages = Array.isArray(images) ? images : existingJob.images;
+      const activeImages = switchedSite ? rawImages.map((img) => ({
+        ...img,
+        wpMediaId: void 0,
+        wpSourceUrl: void 0,
+        uploadError: void 0
+      })) : rawImages;
+      const { baseUrl: canonicalBaseUrl, connection } = await resolveCanonicalWordPressBaseUrl(site);
+      await updateStore((draft) => {
+        const target = draft.sites.find((s) => s.id === site.id);
+        if (target) {
+          target.lastTestedAt = (/* @__PURE__ */ new Date()).toISOString();
+          target.lastTestOk = connection.ok;
+          target.lastTestMessage = connection.message;
+          target.lastTestStatus = connection.httpStatus;
+          target.lastTestBody = connection.responseBody;
+          target.lastAuthHeaderMasked = connection.authHeaderMasked;
+          target.lastWpUser = connection.wpUser;
+          target.lastCapabilities = connection.capabilities;
+        }
+      });
+      const canProceedAsDraft = targetStatus === "draft" && Boolean(connection.capabilities?.editPosts);
+      if (!connection.ok && !canProceedAsDraft) {
+        throw new WordPressHttpError(
+          connection.message,
+          connection.httpStatus || 401,
+          site.name,
+          void 0,
+          connection.responseBody
+        );
+      }
+      activeStage = "uploading_images";
       const includedImages = activeImages.filter((img) => img.included);
       emitStage(
         "uploading_images",
         "active",
-        includedImages.length > 0 ? `Uploading ${includedImages.length} image(s) to WordPress Media Library...` : "No images selected; preparing post body..."
+        includedImages.length > 0 ? `Uploading ${includedImages.length} image(s) to ${site.name} Media Library...` : "No images selected; preparing post body..."
       );
       const urlReplacements = /* @__PURE__ */ new Map();
       const updatedImages = [];
@@ -3214,7 +3623,7 @@ async function startServer() {
           continue;
         }
         try {
-          const uploaded = await uploadImageToWordPress(site, img, activeSeo.slug, i);
+          const uploaded = await uploadImageToWordPress(site, img, activeSeo.slug, i, canonicalBaseUrl);
           urlReplacements.set(img.sourceUrl, uploaded.sourceUrl);
           updatedImages.push({
             ...img,
@@ -3224,6 +3633,9 @@ async function startServer() {
           });
           uploadedCount += 1;
         } catch (err) {
+          if (err instanceof WordPressHttpError && (err.status === 401 || err.status === 403)) {
+            throw err;
+          }
           updatedImages.push({
             ...img,
             uploadError: err instanceof Error ? err.message : "Upload failed"
@@ -3233,17 +3645,17 @@ async function startServer() {
       emitStage(
         "uploading_images",
         "done",
-        includedImages.length > 0 ? `${uploadedCount}/${includedImages.length} image(s) uploaded to WordPress Media Library` : "No images attached"
+        includedImages.length > 0 ? `${uploadedCount}/${includedImages.length} image(s) uploaded to ${site.name} Media Library` : "No images attached"
       );
       const isCopyMode = existingJob.mode === "copy";
       const featuredImage = updatedImages.find((img) => img.included && img.isFeatured && img.wpSourceUrl) ?? updatedImages.find((img) => img.included && img.wpSourceUrl);
       const sourceUrlForClean = existingJob.resolvedUrl || existingJob.originalInputUrl;
       const sanitizedSeo = {
         ...activeSeo,
-        metaTitle: stripSourceUrlsFromText(activeSeo.metaTitle, sourceUrlForClean, site.url) || activeSeo.metaTitle,
-        metaDescription: stripSourceUrlsFromText(activeSeo.metaDescription, sourceUrlForClean, site.url)
+        metaTitle: stripSourceUrlsFromText(activeSeo.metaTitle, sourceUrlForClean, canonicalBaseUrl) || activeSeo.metaTitle,
+        metaDescription: stripSourceUrlsFromText(activeSeo.metaDescription, sourceUrlForClean, canonicalBaseUrl)
       };
-      const sanitizedTitle = stripSourceUrlsFromText(activeTitle, sourceUrlForClean, site.url) || activeTitle;
+      const sanitizedTitle = stripSourceUrlsFromText(activeTitle, sourceUrlForClean, canonicalBaseUrl) || activeTitle;
       const finalPages = activePages.map((page) => {
         let html = replaceImageUrlsInHtml(page.html, urlReplacements);
         if (!isCopyMode) {
@@ -3272,7 +3684,7 @@ ${html}`;
             }
           }
         }
-        html = cleanPublishedPageHtml(html, sourceUrlForClean, site.url);
+        html = cleanPublishedPageHtml(html, sourceUrlForClean, canonicalBaseUrl);
         return {
           ...page,
           html,
@@ -3282,6 +3694,7 @@ ${html}`;
       }).filter((page) => page.html.trim().length > 0).map((page, idx) => ({ ...page, pageNumber: idx + 1 }));
       const wpContent = assembleWordPressContent(finalPages);
       const featuredMediaId = updatedImages.find((img) => img.included && img.isFeatured && img.wpMediaId)?.wpMediaId ?? updatedImages.find((img) => img.included && img.wpMediaId)?.wpMediaId;
+      activeStage = "publishing";
       emitStage(
         "publishing",
         "active",
@@ -3295,7 +3708,8 @@ ${html}`;
         status: targetStatus,
         featuredMediaId,
         categoryName: sanitizedSeo.category,
-        tagNames: sanitizedSeo.tags
+        tagNames: sanitizedSeo.tags,
+        canonicalBaseUrl
       });
       emitStage(
         "publishing",
@@ -3303,23 +3717,28 @@ ${html}`;
         targetStatus === "publish" ? `Published post #${wpPost.id}` : `Draft saved (#${wpPost.id})`
       );
       if (!isCopyMode) {
+        activeStage = "facebook_package";
         emitStage("facebook_package", "active", "Finalizing Facebook package with post link...");
       }
       const rawCaption = facebook?.caption ?? existingJob.facebook.caption;
       const updatedFacebook = {
-        caption: stripSourceUrlsFromText(rawCaption, sourceUrlForClean, site.url) || rawCaption,
+        caption: stripSourceUrlsFromText(rawCaption, sourceUrlForClean, canonicalBaseUrl) || rawCaption,
         hashtags: facebook?.hashtags ?? existingJob.facebook.hashtags,
         postUrl: wpPost.link
       };
       if (!isCopyMode) {
         emitStage("facebook_package", "done", "Facebook package ready to copy");
       }
+      activeStage = "saved";
       emitStage("saved", "active", "Saving record to workspace history...");
       const totalWords = finalPages.reduce((sum, p) => sum + p.wordCount, 0);
       const savedJob = await updateStore((draft) => {
         const idx = draft.jobs.findIndex((j) => j.id === jobId);
         const nextJob = {
           ...existingJob,
+          siteId: site.id,
+          siteName: site.name,
+          language: site.language,
           title: sanitizedTitle,
           pages: finalPages,
           totalWords,
@@ -3345,6 +3764,20 @@ ${html}`;
       res.end();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Publishing to WordPress failed.";
+      if (resolvedSiteId && err instanceof WordPressHttpError && (err.status === 401 || err.status === 403)) {
+        await updateStore((draft) => {
+          const target = draft.sites.find((s) => s.id === resolvedSiteId);
+          if (target) {
+            target.lastTestedAt = (/* @__PURE__ */ new Date()).toISOString();
+            target.lastTestOk = false;
+            target.lastTestMessage = msg;
+            target.lastTestStatus = err.status;
+            target.lastTestBody = err.responseBody ?? target.lastTestBody;
+          }
+        }).catch(() => {
+        });
+      }
+      emitStage(activeStage, "error", msg);
       sendSse(res, "error", { message: msg });
       res.end();
     }

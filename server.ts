@@ -1,6 +1,7 @@
 import { execSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,7 +49,7 @@ import {
 } from './server/lib/wordpress.ts';
 import type { ArticleImage, ArticlePage, EditorialJob, PipelineStage, WordPressSite } from './server/types.ts';
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 const PORT = Number(process.env.PORT) || 3000;
 const selfFile = path.basename(fileURLToPath(import.meta.url));
@@ -1139,13 +1140,22 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  const httpServer = http.createServer(app);
+  let viteServer: { close: () => Promise<void> } | null = null;
+
   // --- Vite (dev) / Built Static SPA (production) ---
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: disableHmr ? false : undefined,
+        hmr: disableHmr ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const tmpDistDir = path.resolve(os.tmpdir(), 's7wari-dist');
@@ -1205,9 +1215,30 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.on('error', (err) => {
+    console.error('Server listen error:', err);
+    process.exit(1);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`S7wari server listening on http://0.0.0.0:${PORT} (${isProduction ? 'production' : 'development'})`);
   });
+
+  const shutdown = async () => {
+    try {
+      await viteServer?.close();
+    } catch {
+      // ignore
+    }
+    httpServer.closeAllConnections?.();
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+
+  process.once('SIGTERM', () => void shutdown());
+  process.once('SIGINT', () => void shutdown());
 }
 
 startServer().catch((err) => {
